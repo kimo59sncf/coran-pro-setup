@@ -4,7 +4,7 @@ import { CalendarDays, ChevronLeft, ChevronRight, Eye, EyeOff, History, Mic, Squ
 import { useT } from "@/lib/i18n";
 import { SURAHS, surahName, surahQuery } from "@/lib/quran";
 import { setState, useStore, type SessionRecord } from "@/lib/store";
-import { alignRecitation, splitWords } from "@/lib/recitation";
+import { alignFocus, hear, isComplete, jumpTrack, restartTrack, splitWords, startTrack } from "@/lib/recitation";
 import { HIZB_START, JUZ_START, hizbOf, juzOf } from "@/lib/mushaf";
 import { feedback } from "@/lib/feedback";
 
@@ -26,7 +26,7 @@ export function MemorizeMushaf() {
   const reciter = useStore((s) => s.reciter);
   const [s, setS] = useState(1);
   const [focus, setFocus] = useState(1);
-  const [heard, setHeard] = useState("");
+  const [track, setTrack] = useState(() => startTrack(1));
   const [listening, setListening] = useState(false);
   const [err, setErr] = useState<string | null>(null);
   const [manualReveal, setManualReveal] = useState<Set<number>>(new Set());
@@ -35,23 +35,24 @@ export function MemorizeMushaf() {
   const q = useQuery(surahQuery(s, lang, reciter));
   const srRef = useRef<{ stop: () => void } | null>(null);
   const stoppedRef = useRef(true);
-  const consumedRef = useRef(0);
-  const resultCountRef = useRef(0);
   const sessionRef = useRef({ start: Date.now(), from: 1, to: 1, correct: 0, close: 0, wrong: 0, missed: 0, completed: 0 });
-  const prevStatusRef = useRef<Record<number, string>>({});
+  const prevStatusRef = useRef<Record<string, string>>({});
   const ayahRefs = useRef<Record<number, HTMLDivElement | null>>({});
   const sessions = useStore((st) => st.sessions);
   const memorizedAyahs = useStore((st) => st.memorizedAyahs);
 
-  const ayah = q.data?.find((x) => x.n === focus);
-  const words = useMemo(() => (ayah ? splitWords(ayah.ar) : []), [ayah]);
-  const results = useMemo(() => alignRecitation(words, heard), [words, heard]);
+  const ayahWords = useMemo(() => (q.data ?? []).map((a) => splitWords(a.ar)), [q.data]);
+  const words = ayahWords[focus - 1] ?? [];
+  const results = useMemo(() => alignFocus(ayahWords, track, focus), [ayahWords, track, focus]);
+  // Latest position, for recognizer callbacks that outlive a render.
+  const posRef = useRef({ ayahWords, focus });
+  posRef.current = { ayahWords, focus };
 
   const info = SURAHS[s - 1];
   const total = q.data?.length ?? info?.ayahs ?? 0;
 
   // Reset on surah change (focus is set explicitly by the selectors/jump).
-  useEffect(() => { setHeard(""); setManualReveal(new Set()); setErr(null); }, [s]);
+  useEffect(() => { setManualReveal(new Set()); setErr(null); }, [s]);
   // Scroll to the focus ayah when it changes (Juz/Hizb/Surah selection or advance).
   useEffect(() => {
     const el = ayahRefs.current[focus];
@@ -68,20 +69,18 @@ export function MemorizeMushaf() {
     r.continuous = true;
     r.interimResults = true;
     r.onresult = (e: any) => {
-      if (stoppedRef.current) return;
-      resultCountRef.current = e.results.length;
-      let text = "";
-      for (let i = consumedRef.current; i < e.results.length; i++) text += e.results[i][0].transcript;
-      setHeard(text);
+      if (stoppedRef.current || srRef.current !== r) return;
+      const parts = Array.from(e.results as ArrayLike<ArrayLike<{ transcript: string }>>, (res) => res[0]?.transcript ?? "");
+      setTrack((prev) => hear(prev, parts));
     };
     r.onerror = (e: any) => {
       if (e?.error === "not-allowed" || e?.error === "service-not-allowed") { setErr(t("micDenied")); setListening(false); }
     };
     r.onend = () => {
       if (!stoppedRef.current && srRef.current === r) {
-        consumedRef.current = 0;
-        resultCountRef.current = 0;
-        setHeard("");
+        // Silence ended the session: keep the words already recited in this ayah.
+        const pos = posRef.current;
+        setTrack((prev) => restartTrack(pos.ayahWords, prev, pos.focus));
         try { r.start(); } catch { /* ignore */ }
       }
     };
@@ -90,11 +89,9 @@ export function MemorizeMushaf() {
   };
 
   const startRecite = () => {
-    setHeard("");
+    setTrack(startTrack(focus));
     setErr(null);
     stoppedRef.current = false;
-    consumedRef.current = 0;
-    resultCountRef.current = 0;
     sessionRef.current = { start: Date.now(), from: focus, to: focus, correct: 0, close: 0, wrong: 0, missed: 0, completed: 0 };
     prevStatusRef.current = {};
     setListening(true);
@@ -109,14 +106,17 @@ export function MemorizeMushaf() {
     saveSession();
   };
 
-  const advance = (d: number) => {
+  // Manual move: what was said before no longer counts, but listening goes on.
+  const jumpTo = (surah: number, ayah: number) => {
+    prevStatusRef.current = {};
+    setTrack((prev) => jumpTrack(prev, ayah));
+    setS(surah);
+    setFocus(ayah);
+  };
+
+  const step = (d: number) => {
     const next = Math.min(total, Math.max(1, focus + d));
-    if (next === focus) return;
-    // Consume the results so far (current ayah) and keep the SAME recognition
-    // session running: the next words belong to the new ayah, with no restart gap.
-    consumedRef.current = resultCountRef.current;
-    setFocus(next);
-    setHeard("");
+    if (next !== focus) jumpTo(s, next);
   };
 
   const toggleReveal = (n: number) => setManualReveal((prev) => {
@@ -149,21 +149,19 @@ export function MemorizeMushaf() {
   // Feedback (sound/vibration) + session counters on word status transitions.
   useEffect(() => {
     results.forEach((r, i) => {
-      const prev = prevStatusRef.current[i];
-      if (prev === r.status) return;
-      prevStatusRef.current[i] = r.status;
+      const key = `${focus}:${i}`;
+      if (prevStatusRef.current[key] === r.status) return;
+      prevStatusRef.current[key] = r.status;
       if (r.status === "correct") { sessionRef.current.correct++; feedback("correct"); }
       else if (r.status === "close") sessionRef.current.close++;
       else if (r.status === "wrong") { sessionRef.current.wrong++; feedback("wrong"); }
       else if (r.status === "missed") sessionRef.current.missed++;
     });
-  }, [results]);
+  }, [results, focus]);
 
   // Auto-advance to the next ayah once the current one is fully recited correctly.
   useEffect(() => {
-    if (!listening || !results.length) return;
-    const done = results.every((r) => r.status === "correct" || r.status === "close");
-    if (!done) return;
+    if (!listening || !isComplete(results)) return;
     // Keep the correctly recited ayah revealed and mark it memorized.
     setManualReveal((prev) => { const next = new Set(prev); next.add(focus); return next; });
     const key = `${s}:${focus}`;
@@ -172,7 +170,8 @@ export function MemorizeMushaf() {
     sessionRef.current.to = focus;
     feedback("done");
     if (focus >= total) { stopRecite(); return; }
-    advance(1);
+    // Keep the transcript: the same recognizer result usually goes on with the next ayah.
+    setFocus(focus + 1);
   }, [results, listening, focus, total]); // eslint-disable-line react-hooks/exhaustive-deps
 
   return (
@@ -187,20 +186,20 @@ export function MemorizeMushaf() {
             <div className="text-sm font-semibold">{t("ayah")} {num(focus)} <span className="font-normal text-muted-foreground">/ {num(total)}</span></div>
             <div className="text-xs text-muted-foreground">{listening ? <span className="font-medium text-gold">{t("listening")}…</span> : "\u00A0"}</div>
           </div>
-          <button onClick={() => advance(-1)} aria-label={t("prev")} title={t("prev")} className="chip"><ChevronLeft className="h-4 w-4 rtl:rotate-180" /></button>
-          <button onClick={() => advance(1)} aria-label={t("nextAyah")} title={t("nextAyah")} className="chip"><ChevronRight className="h-4 w-4 rtl:rotate-180" /></button>
+          <button onClick={() => step(-1)} aria-label={t("prev")} title={t("prev")} className="chip"><ChevronLeft className="h-4 w-4 rtl:rotate-180" /></button>
+          <button onClick={() => step(1)} aria-label={t("nextAyah")} title={t("nextAyah")} className="chip"><ChevronRight className="h-4 w-4 rtl:rotate-180" /></button>
           <button onClick={() => setShowHistory(true)} aria-label={t("history")} title={t("history")} className="grid h-11 w-11 shrink-0 place-items-center rounded-xl border bg-card text-muted-foreground transition-colors hover:text-foreground">
             <History className="h-5 w-5" />
           </button>
         </div>
         <div className="mt-2 grid grid-cols-[1.5fr_1fr_1fr] gap-2">
-          <select value={s} onChange={(e) => { saveSession(); setS(Number(e.target.value)); setFocus(1); }} aria-label={t("surah")} className="min-h-11 min-w-0 rounded-xl border bg-card px-2 text-sm">
+          <select value={s} onChange={(e) => { saveSession(); jumpTo(Number(e.target.value), 1); }} aria-label={t("surah")} className="min-h-11 min-w-0 rounded-xl border bg-card px-2 text-sm">
             {SURAHS.map((x) => <option key={x.n} value={x.n}>{num(x.n)}. {surahName(x, lang)}</option>)}
           </select>
-          <select value={juzOf(s, focus)} onChange={(e) => { saveSession(); const [js, ja] = JUZ_START[Number(e.target.value) - 1]!; setS(js); setFocus(ja); }} aria-label={t("juz")} className="min-h-11 min-w-0 rounded-xl border bg-card px-2 text-sm">
+          <select value={juzOf(s, focus)} onChange={(e) => { saveSession(); const [js, ja] = JUZ_START[Number(e.target.value) - 1]!; jumpTo(js, ja); }} aria-label={t("juz")} className="min-h-11 min-w-0 rounded-xl border bg-card px-2 text-sm">
             {JUZ_START.map((_, i) => <option key={i} value={i + 1}>{t("juz")} {num(i + 1)}</option>)}
           </select>
-          <select value={hizbOf(s, focus)} onChange={(e) => { saveSession(); const [hs, ha] = HIZB_START[Number(e.target.value) - 1]!; setS(hs); setFocus(ha); }} aria-label={t("hizb")} className="min-h-11 min-w-0 rounded-xl border bg-card px-2 text-sm">
+          <select value={hizbOf(s, focus)} onChange={(e) => { saveSession(); const [hs, ha] = HIZB_START[Number(e.target.value) - 1]!; jumpTo(hs, ha); }} aria-label={t("hizb")} className="min-h-11 min-w-0 rounded-xl border bg-card px-2 text-sm">
             {HIZB_START.map((_, i) => <option key={i} value={i + 1}>{t("hizb")} {num(i + 1)}</option>)}
           </select>
         </div>
