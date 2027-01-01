@@ -4,6 +4,8 @@ import { cachedAudioUrl, surahTracks } from "./downloads";
 import { playlistStart, followingSurah, randomSurah } from "./playback";
 import { PlayerCtx, type PlayerContextValue, type Track, type Repeat } from "./player-context";
 import { AudioPreloader } from "./audio-preloader";
+import { isNativeApp } from "./platform";
+import { onMediaAction, startMediaPlayback, stopMediaPlayback, updateMediaPlayback } from "./media-playback";
 
 export function PlayerProvider({ children }: { children: ReactNode }) {
   const audio = useRef<HTMLAudioElement | null>(null);
@@ -22,20 +24,33 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
   const preloader = useRef<AudioPreloader | null>(null);
   const st = useRef({ queue, index, repeat, speed });
   st.current = { queue, index, repeat, speed };
+  const meta = useRef({ title: "CoranProFree", artist: "CoranProFree" });
+  const mediaStarted = useRef(false);
+
+  /** Mirrors playback state to the native foreground service / Media Session (no-op on web). */
+  function notifyMedia(playing: boolean) {
+    const payload = { title: meta.current.title, artist: meta.current.artist, playing };
+    if (!mediaStarted.current) {
+      mediaStarted.current = true;
+      void startMediaPlayback(payload);
+    } else {
+      void updateMediaPlayback(payload);
+    }
+  }
 
   useEffect(() => {
     const el = new Audio();
     audio.current = el;
     preloader.current = new AudioPreloader(cachedAudioUrl);
     bindAudio(el);
-    return () => { request.current++; audio.current?.pause(); preloader.current?.clear(); if (blobUrl.current) URL.revokeObjectURL(blobUrl.current); };
+    return () => { request.current++; audio.current?.pause(); preloader.current?.clear(); if (blobUrl.current) URL.revokeObjectURL(blobUrl.current); stopMediaPlayback(); mediaStarted.current = false; };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   function bindAudio(el: HTMLAudioElement) {
-    el.onplay = () => { if (audio.current === el) setPlaying(true); };
-    el.onpause = () => { if (audio.current === el) setPlaying(false); };
-    el.onerror = () => { if (audio.current === el) { setError(true); setPlaying(false); } };
+    el.onplay = () => { if (audio.current === el) setPlaying(true); notifyMedia(true); };
+    el.onpause = () => { if (audio.current === el) setPlaying(false); notifyMedia(false); };
+    el.onerror = () => { if (audio.current === el) { setError(true); setPlaying(false); } stopMediaPlayback(); mediaStarted.current = false; };
     el.ontimeupdate = () => { if (audio.current === el) { setProgress(el.duration ? el.currentTime / el.duration : 0); setCurrentTime(el.currentTime); setDuration(el.duration || 0); } };
     el.onended = () => {
       if (audio.current !== el) return;
@@ -47,6 +62,7 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
       const next = followingSurah(queue[index]?.s ?? 114, preferences.playlist, preferences.autoAdvance, preferences.playlistShuffle);
       if (next) { void playNext(next); return; }
       setPlaying(false);
+      stopMediaPlayback(); mediaStarted.current = false;
     };
   }
 
@@ -60,6 +76,15 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
   useEffect(() => { prepareNext(index, queue); }, [index, queue, repeat]); // eslint-disable-line react-hooks/exhaustive-deps
 
   useEffect(() => { if (audio.current) audio.current.playbackRate = speed; }, [speed]);
+
+  useEffect(() => {
+    return onMediaAction((action) => {
+      if (action === "play") audio.current?.play().catch(() => setError(true));
+      else if (action === "pause") audio.current?.pause();
+      else if (action === "next") load(Math.min(st.current.index + 1, st.current.queue.length - 1), st.current.queue);
+      else if (action === "prev") load(Math.max(st.current.index - 1, 0), st.current.queue);
+    });
+  }, []); // eslint-disable-line react-hooks/exhaustive-deps
 
   async function load(i: number, q: Track[]) {
     let el = audio.current; const tr = q[i];
@@ -84,10 +109,11 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
     blobUrl.current = url.startsWith("blob:") ? url : null;
     if (!ready) el.src = url;
     el.playbackRate = st.current.speed;
+    meta.current = { title: `Surah ${tr.s} · ${tr.a}`, artist: "CoranProFree" };
     el.play().catch(() => { if (id === request.current) setError(true); });
     prepareNext(i, q);
     setState(() => ({ lastListen: { s: tr.s, a: tr.a } }));
-    if ("mediaSession" in navigator) {
+    if (!isNativeApp() && "mediaSession" in navigator) {
       navigator.mediaSession.metadata = new MediaMetadata({ title: `Surah ${tr.s} · ${tr.a}`, artist: "CoranProFree" });
       navigator.mediaSession.setActionHandler("nexttrack", () => load(Math.min(st.current.index + 1, st.current.queue.length - 1), st.current.queue));
       navigator.mediaSession.setActionHandler("previoustrack", () => load(Math.max(st.current.index - 1, 0), st.current.queue));
@@ -140,7 +166,7 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
     setSpeed, setRepeat,
     seek: (delta) => { const el = audio.current; if (el && el.duration) el.currentTime = Math.max(0, Math.min(el.duration, el.currentTime + delta)); },
     seekTo: (t) => { const el = audio.current; if (el && el.duration) el.currentTime = Math.max(0, Math.min(el.duration, t)); },
-    stop: () => { request.current++; preloader.current?.clear(); audio.current?.pause(); if (blobUrl.current) URL.revokeObjectURL(blobUrl.current); blobUrl.current = null; st.current.queue = []; setQueue([]); },
+    stop: () => { request.current++; preloader.current?.clear(); audio.current?.pause(); if (blobUrl.current) URL.revokeObjectURL(blobUrl.current); blobUrl.current = null; st.current.queue = []; setQueue([]); stopMediaPlayback(); mediaStarted.current = false; },
   };
   return <PlayerCtx.Provider value={value}>{children}</PlayerCtx.Provider>;
 }

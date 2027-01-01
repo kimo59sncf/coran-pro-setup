@@ -47,9 +47,9 @@ Sources dans `resources/` (icon-only.png 1024², icon-foreground/background.png,
 
 **iOS** : `UIBackgroundModes` = `audio` est activé dans `ios/App/App/Info.plist` : la lecture continue écran verrouillé ou app en arrière-plan, avec les commandes de lecture sur l'écran verrouillé (Media Session). À déclarer comme tel dans App Store Connect si demandé.
 
-**Android** : `MainActivity.onPause()` relance le WebView juste après sa mise en pause, sinon Android coupe l'audio dès que l'écran s'éteint ou que l'app passe en arrière-plan. Les commandes de lecture restent disponibles via la notification Media Session. Aucune permission supplémentaire n'est nécessaire.
+**Android** : un service de premier plan (`MediaPlaybackService.java`) + Media Session natif maintiennent la lecture écran éteint / app en arrière-plan et affichent une notification avec lecture/pause, précédent, suivant. Le plugin `MediaPlaybackPlugin` fait le pont avec le lecteur WebView (état + boutons). Permissions requises : `FOREGROUND_SERVICE`, `FOREGROUND_SERVICE_MEDIA_PLAYBACK`, `POST_NOTIFICATIONS` (Android 13+), `WAKE_LOCK`. `MainActivity.onPause()` relance aussi le WebView pour ne pas couper l'audio.
 
 ## Publication
-**Google Play** : compte développeur (25 $) → créer l'app → fiche (captures, description, icône 512, image 1024×500) → Règles de confidentialité (URL) → Sécurité des données (aucune donnée collectée) → classification du contenu → envoyer l'AAB en test interne → production.
+**Google Play** : compte développeur (25 $) → créer l'app → fiche (captures, description, icône 512, image 1024×500) → Règles de confidentialité (URL) → Sécurité des données (déclarer le micro : la récitation guidée passe par la reconnaissance vocale de l'appareil, souvent Google) → classification du contenu → envoyer l'AAB en test interne → production.
 
 **App Store** : Apple Developer (99 $/an) → App Store Connect : nouvelle app, Bundle ID `com.coranprofree.app` → Xcode : Team + signature automatique → Archive → Upload → TestFlight → fiche (captures 6.7"/6.5"/iPad, confidentialité « aucune donnée collectée ») → soumettre à l'examen.
